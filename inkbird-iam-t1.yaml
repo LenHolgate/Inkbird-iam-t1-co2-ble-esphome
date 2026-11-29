@@ -3,7 +3,6 @@ substitutions:
   friendly_name: Inkbird IAM-T1
   ble_client_id: inkbird_iam_t1_co2
   mac_address: 00:00:00:00:00:00
-  poll_data_packet: [0x55, 0xaa, 0x09, 0x06, 0x01, 0x0f]
   service_uuid: "0000ffe0-0000-1000-8000-00805f9b34fb"
   notification_uuid: "0000ffe4-0000-1000-8000-00805f9b34fb"
   write_uuid: "0000ffe9-0000-1000-8000-00805f9b34fb"
@@ -40,11 +39,10 @@ ble_client:
         - lambda: |
             ESP_LOGD("ble_client_lambda", "Connected to inkbird BLE device");
         - delay: 500ms
-        - ble_client.ble_write:
-            id: ${ble_client_id}
-            service_uuid: ${service_uuid}
-            characteristic_uuid: ${write_uuid}
-            value: ${poll_data_packet}
+        - script.execute:
+            id: inkbird_send_frame
+            cmd: 0x09                # Request all devcice telemetry and settings 
+            payload: [0x01]          
         - binary_sensor.template.publish:
             id: inkbird_ble_connected
             state: ON
@@ -647,11 +645,10 @@ interval:
           condition:
             lambda: 'return id(${ble_client_id})->connected();'
           then:
-            - ble_client.ble_write:
-                id: ${ble_client_id}
-                service_uuid: ${service_uuid}
-                characteristic_uuid: ${write_uuid}
-                value: ${poll_data_packet}
+          - script.execute:
+              id: inkbird_send_frame
+              cmd: 0x09                # Request all devcice telemetry and settings 
+              payload: [0x01]          
       
 button:
   - platform: restart
