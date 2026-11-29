@@ -54,7 +54,8 @@ ble_client:
 
 script:
   # ===========================================================================
-  # Central Frame Builder & BLE Writer (Single place for 55 AA, Length & CRC)
+  # Central Frame Builder & BLE Writer - Recursively queues CMD 0x09 poll and
+  # is a single place for 55 AA, Length & CRC framing logic
   # ===========================================================================
   - id: inkbird_send_frame
     mode: queued
@@ -86,7 +87,17 @@ script:
 
             ESP_LOGD("inkbird_write", "Sending CMD 0x%02X: %s", cmd, format_hex_pretty(frame).c_str());
             return frame;
-  
+
+      # Give the IAM-T1 500ms to process the command, then recursively queue a 0x09 poll
+      - delay: 500ms
+      - if:
+          condition:
+            lambda: 'return cmd != 0x09;'
+          then:
+            - script.execute:
+                id: inkbird_send_frame
+                cmd: 0x09
+                payload: [0x01]  
   # CMD 0x02: Write Sampling Interval (1, 2, 5, or 10 min)
   - id: inkbird_send_interval
     mode: queued
