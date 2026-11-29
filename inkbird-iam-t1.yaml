@@ -55,25 +55,51 @@ ble_client:
             state: OFF
 
 script:
-  # CMD 0x02: Write Sampling Interval (1, 2, 5, or 10 min)
-  - id: inkbird_send_interval
+  # ===========================================================================
+  # Central Frame Builder & BLE Writer (Single place for 55 AA, Length & CRC)
+  # ===========================================================================
+  - id: inkbird_send_frame
     mode: queued
     parameters:
-      interval_code: int
+      cmd: int
+      payload: int[]
     then:
       - ble_client.ble_write:
           id: ${ble_client_id}
           service_uuid: ${service_uuid}
           characteristic_uuid: ${write_uuid}
           value: !lambda |-
-            uint8_t code = static_cast<uint8_t>(interval_code);
-            std::vector<uint8_t> frame = {0x55, 0xAA, 0x02, 0x0B, code, 0x00, 0x01, 0x00, 0x00, 0x00};
+            std::vector<uint8_t> frame;
+            frame.reserve(payload.size() + 5);
+            frame.push_back(0x55);
+            frame.push_back(0xAA);
+            frame.push_back(static_cast<uint8_t>(cmd));
+            frame.push_back(static_cast<uint8_t>(payload.size() + 5));
+
+            for (int b : payload) {
+              frame.push_back(static_cast<uint8_t>(b & 0xFF));
+            }
+
             uint8_t checksum = 0;
-            for (uint8_t b : frame) checksum += b;
+            for (uint8_t b : frame) {
+              checksum += b;
+            }
             frame.push_back(checksum);
-            ESP_LOGD("inkbird_write", "Sending CMD 0x02: %s", format_hex_pretty(frame).c_str());
+
+            ESP_LOGD("inkbird_write", "Sending CMD 0x%02X: %s", cmd, format_hex_pretty(frame).c_str());
             return frame;
-            
+  
+  # CMD 0x02: Write Sampling Interval (1, 2, 5, or 10 min)
+  - id: inkbird_send_interval
+    mode: queued
+    parameters:
+      interval_code: int
+    then:
+      - script.execute:
+          id: inkbird_send_frame
+          cmd: 0x02
+          payload: !lambda 'return {interval_code, 0x00, 0x01, 0x00, 0x00, 0x00};'
+          
   # CMD 0x03: Write Display & Buzzer CO2 Thresholds
   - id: inkbird_send_thresholds
     mode: queued
@@ -83,28 +109,17 @@ script:
       buz_red: int
       buz_yel: int
     then:
-      - ble_client.ble_write:
-          id: ${ble_client_id}
-          service_uuid: ${service_uuid}
-          characteristic_uuid: ${write_uuid}
-          value: !lambda |-
-            uint16_t dr = static_cast<uint16_t>(disp_red);
-            uint16_t dy = static_cast<uint16_t>(disp_yel);
-            uint16_t br = static_cast<uint16_t>(buz_red);
-            uint16_t by = static_cast<uint16_t>(buz_yel);
-            std::vector<uint8_t> frame = {
-              0x55, 0xAA, 0x03, 0x0E,
-              static_cast<uint8_t>((dr >> 8) & 0xFF), static_cast<uint8_t>(dr & 0xFF),
-              static_cast<uint8_t>((dy >> 8) & 0xFF), static_cast<uint8_t>(dy & 0xFF),
-              static_cast<uint8_t>((br >> 8) & 0xFF), static_cast<uint8_t>(br & 0xFF),
-              static_cast<uint8_t>((by >> 8) & 0xFF), static_cast<uint8_t>(by & 0xFF),
+      - script.execute:
+          id: inkbird_send_frame
+          cmd: 0x03
+          payload: !lambda |-
+            return {
+              (disp_red >> 8) & 0xFF, disp_red & 0xFF,
+              (disp_yel >> 8) & 0xFF, disp_yel & 0xFF,
+              (buz_red  >> 8) & 0xFF, buz_red  & 0xFF,
+              (buz_yel  >> 8) & 0xFF, buz_yel  & 0xFF,
               0x00
             };
-            uint8_t checksum = 0;
-            for (uint8_t b : frame) checksum += b;
-            frame.push_back(checksum);
-            ESP_LOGD("inkbird_write", "Sending CMD 0x03: %s", format_hex_pretty(frame).c_str());
-            return frame;
 
   # CMD 0x04: Write Alarm Master Switch & Repeat Mode (Once vs Always)
   - id: inkbird_send_alarm_config
@@ -113,29 +128,20 @@ script:
       alarm_on: bool
       repeat_always: bool
     then:
-      - ble_client.ble_write:
-          id: ${ble_client_id}
-          service_uuid: ${service_uuid}
-          characteristic_uuid: ${write_uuid}
-          value: !lambda |-
-            uint8_t on_byte     = alarm_on ? 0x01 : 0x00;
-            uint8_t repeat_byte = repeat_always ? 0x01 : 0x00;
-
-            uint16_t scale = 5000;
+      - script.execute:
+          id: inkbird_send_frame
+          cmd: 0x04
+          payload: !lambda |-
+            int scale = 5000;
             if (id(inkbird_sensor_scale).has_state() && !std::isnan(id(inkbird_sensor_scale).state)) {
-              scale = static_cast<uint16_t>(id(inkbird_sensor_scale).state);
+              scale = static_cast<int>(id(inkbird_sensor_scale).state);
             }
-            std::vector<uint8_t> frame = {
-              0x55, 0xAA, 0x04, 0x09,
-              on_byte, repeat_byte,
-              static_cast<uint8_t>((scale >> 8) & 0xFF),
-              static_cast<uint8_t>(scale & 0xFF)
+            return {
+              alarm_on ? 0x01 : 0x00,
+              repeat_always ? 0x01 : 0x00,
+              (scale >> 8) & 0xFF,
+              scale & 0xFF
             };
-            uint8_t checksum = 0;
-            for (uint8_t b : frame) checksum += b;
-            frame.push_back(checksum);
-            ESP_LOGD("inkbird_write", "Sending CMD 0x04: %s", format_hex_pretty(frame).c_str());
-            return frame;
 
   # CMD 0x05: Write Temperature Unit (°C vs °F) preserving current offsets
   - id: inkbird_send_unit
@@ -143,29 +149,20 @@ script:
     parameters:
       use_fahrenheit: bool
     then:
-      - ble_client.ble_write:
-          id: ${ble_client_id}
-          service_uuid: ${service_uuid}
-          characteristic_uuid: ${write_uuid}
-          value: !lambda |-
-            int16_t t_off = id(inkbird_temp_offset).has_state() ? static_cast<int16_t>(roundf(id(inkbird_temp_offset).state * 10.0f)) : 0;
-            int16_t h_off = id(inkbird_humidity_offset).has_state() ? static_cast<int16_t>(roundf(id(inkbird_humidity_offset).state * 10.0f)) : 0;
-            int16_t c_off = id(inkbird_co2_offset).has_state() ? static_cast<int16_t>(roundf(id(inkbird_co2_offset).state)) : 0;
-            uint8_t unit_byte = use_fahrenheit ? 0x01 : 0x00;
-
-            std::vector<uint8_t> frame = {
-              0x55, 0xAA, 0x05, 0x0C,
-              static_cast<uint8_t>((t_off >> 8) & 0xFF), static_cast<uint8_t>(t_off & 0xFF),
-              static_cast<uint8_t>((h_off >> 8) & 0xFF), static_cast<uint8_t>(h_off & 0xFF),
-              static_cast<uint8_t>((c_off >> 8) & 0xFF), static_cast<uint8_t>(c_off & 0xFF),
-              unit_byte
+      - script.execute:
+          id: inkbird_send_frame
+          cmd: 0x05
+          payload: !lambda |-
+            int t_off = id(inkbird_temp_offset).has_state() ? static_cast<int>(roundf(id(inkbird_temp_offset).state * 10.0f)) : 0;
+            int h_off = id(inkbird_humidity_offset).has_state() ? static_cast<int>(roundf(id(inkbird_humidity_offset).state * 10.0f)) : 0;
+            int c_off = id(inkbird_co2_offset).has_state() ? static_cast<int>(roundf(id(inkbird_co2_offset).state)) : 0;
+            return {
+              (t_off >> 8) & 0xFF, t_off & 0xFF,
+              (h_off >> 8) & 0xFF, h_off & 0xFF,
+              (c_off >> 8) & 0xFF, c_off & 0xFF,
+              use_fahrenheit ? 0x01 : 0x00
             };
-            uint8_t checksum = 0;
-            for (uint8_t b : frame) checksum += b;
-            frame.push_back(checksum);
-            ESP_LOGD("inkbird_write", "Sending CMD 0x05: %s", format_hex_pretty(frame).c_str());
-            return frame;            
-
+            
 switch:
   - platform: template
     id: inkbird_alarm_switch
