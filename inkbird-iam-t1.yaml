@@ -61,8 +61,26 @@ binary_sensor:
     device_class: connectivity
     entity_category: diagnostic
 
+  - platform: template
+    id: inkbird_buzzer_enabled
+    name: "CO2 Alarm Buzzer"
+    icon: 'mdi:volume-high'
+    entity_category: diagnostic
+
+  - platform: template
+    id: inkbird_alarm_enabled
+    name: "CO2 Alarm Enabled"
+    icon: 'mdi:bell-ring'
+    entity_category: diagnostic
+
+  - platform: template
+    id: inkbird_alarm_repeat_always
+    name: "CO2 Alarm Repeat Always"
+    icon: 'mdi:repeat'
+    entity_category: diagnostic  
+    
 sensor:
-  # 2. BLE Signal Strength (Updates during BLE scans before/between connections)
+  # 1. BLE Signal Strength (Updates during BLE scans before/between connections)
   - platform: ble_client
     type: rssi
     ble_client_id: ${ble_client_id}
@@ -74,7 +92,7 @@ sensor:
     entity_category: diagnostic
     update_interval: 30s
 
-  # 3. Primary BLE Sensor: Subscribes to notifications and parses all 4 metrics
+  # 2. Primary BLE Sensor: Subscribes to notifications and routes all 55 AA packets
   - platform: ble_client
     ble_client_id: ${ble_client_id}
     id: inkbird_co2
@@ -90,50 +108,171 @@ sensor:
     type: characteristic
     update_interval: never
     lambda: |-
-      // 1. Dump the raw BLE byte array as formatted hex (e.g., "AA.BB.CC...")
       ESP_LOGD("inkbird_dump", "Raw BLE payload (%d bytes): %s", x.size(), format_hex_pretty(x).c_str());
 
-      // Ensure packet has all 13 bytes needed (indices 0 through 12)
-      if (x.size() < 13) {
-        ESP_LOGW("inkbird", "Short BLE packet received (%d bytes)", x.size());
-        return NAN;
+      // Ignore unframed ack packets (e.g., 00-00-00-00-00-10) or short frames
+      if (x.size() < 6 || x.at(0) != 0x55 || x.at(1) != 0xAA) {
+        return {};
       }
 
-      // Extract raw values from the Inkbird IAM-T1 payload
-      bool is_negative = (x[4] & 0x0F) == 1;
-      uint16_t raw_temp = (static_cast<uint16_t>(x[5]) << 8) | x[6];
-      uint16_t raw_hum  = (static_cast<uint16_t>(x[7]) << 8) | x[8];
-      uint16_t co2      = (static_cast<uint16_t>(x[9]) << 8) | x[10];
-      uint16_t pressure = (static_cast<uint16_t>(x[11]) << 8) | x[12];
-
-      // 2. Dump the parsed raw values before sanity checks/filtering
-      ESP_LOGD("inkbird_dump", "Parsed -> Neg: %d | RawTemp: %u | RawHum: %u | CO2: %u | Press: %u", 
-               is_negative, raw_temp, raw_hum, co2, pressure);
-      
-      // Basic sanity check on CO2 to ignore non-measurement/corrupt frames
-      if (co2 < 350 || co2 > 10000) {
-        ESP_LOGW("inkbird", "Invalid CO2 reading ignored: %u ppm", co2);
-        return NAN;
+      // Validate modulo-256 checksum
+      uint8_t checksum = 0;
+      for (size_t i = 0; i < x.size() - 1; i++) {
+        checksum += x.at(i);
+      }
+      if (checksum != x.at(x.size() - 1)) {
+        ESP_LOGW("inkbird", "Checksum mismatch: expected 0x%02X, got 0x%02X", checksum, x.at(x.size() - 1));
+        return {};
       }
 
-      // Calculate final temperature & humidity
-      float temp = static_cast<float>(raw_temp) / 10.0f;
-      if (is_negative) {
-        temp = -temp;
+      uint8_t cmd = x.at(2);
+
+      switch (cmd) {
+        // =====================================================================
+        // CMD 0x01: Live Sensor Measurement Frame (16 bytes)
+        // =====================================================================
+        case 0x01: {
+          if (x.size() < 13) {
+            ESP_LOGW("inkbird", "Short measurement packet (%d bytes)", x.size());
+            return {};
+          }
+
+          bool is_fahrenheit = ((x.at(4) >> 4) & 0x0F) == 1;
+          bool is_negative   = (x.at(4) & 0x0F) == 1;
+
+          uint16_t raw_temp = (static_cast<uint16_t>(x.at(5)) << 8) | x.at(6);
+          uint16_t raw_hum  = (static_cast<uint16_t>(x.at(7)) << 8) | x.at(8);
+          uint16_t co2      = (static_cast<uint16_t>(x.at(9)) << 8) | x.at(10);
+          uint16_t pressure = (static_cast<uint16_t>(x.at(11)) << 8) | x.at(12);
+
+          if (co2 < 350 || co2 > 10000) {
+            ESP_LOGW("inkbird", "Out-of-range CO2 reading ignored: %u ppm", co2);
+            return {};
+          }
+
+          float temp = static_cast<float>(raw_temp) / 10.0f;
+          if (is_negative) {
+            temp = -temp;
+          }
+          if (is_fahrenheit) {
+            temp = (temp - 32.0f) * 5.0f / 9.0f;
+          }
+
+          float humidity = static_cast<float>(raw_hum) / 10.0f;
+
+          ESP_LOGD("inkbird_dump", "Measurement -> Unit: %s | Temp(C): %.1f | Hum: %.1f | CO2: %u | Press: %u",
+                   is_fahrenheit ? "F" : "C", temp, humidity, co2, pressure);
+
+          id(inkbird_temp).publish_state(temp);
+          id(inkbird_humidity).publish_state(humidity);
+          id(inkbird_pressure).publish_state(static_cast<float>(pressure));
+          id(inkbird_is_fahrenheit).publish_state(is_fahrenheit);
+
+          return static_cast<float>(co2);
+        }
+
+        // =====================================================================
+        // CMD 0x02: Sampling Interval & Device Status Frame (11 bytes)
+        // =====================================================================
+        case 0x02: {
+          if (x.size() >= 11) {
+            uint8_t interval_code = x.at(4);
+            float interval_min = NAN;
+
+            switch (interval_code) {
+              case 0x00: interval_min = 1.0f; break;
+              case 0x01: interval_min = 2.0f; break;
+              case 0x02: interval_min = 5.0f; break;
+              case 0x04: interval_min = 10.0f; break;
+              default:
+                ESP_LOGW("inkbird", "Unknown sampling interval code: 0x%02X", interval_code);
+                break;
+            }
+
+            ESP_LOGD("inkbird_dump", "Config 0x02 -> IntervalCode: 0x%02X (%.0f min)",
+                     interval_code, interval_min);
+
+            if (!std::isnan(interval_min)) {
+              id(inkbird_sampling_interval).publish_state(interval_min);
+            }
+          }
+          return {};
+        }
+
+        // =====================================================================
+        // CMD 0x03: CO2 Display Thresholds, Buzzer Thresholds & Mute Flag (14 bytes)
+        // =====================================================================
+        case 0x03: {
+          if (x.size() >= 14) {
+            uint16_t display_red_thresh    = (static_cast<uint16_t>(x.at(4)) << 8) | x.at(5);
+            uint16_t display_yellow_thresh = (static_cast<uint16_t>(x.at(6)) << 8) | x.at(7);
+            uint16_t buzzer_red_thresh     = (static_cast<uint16_t>(x.at(8)) << 8) | x.at(9);
+            uint16_t buzzer_yellow_thresh  = (static_cast<uint16_t>(x.at(10)) << 8) | x.at(11);
+            bool buzzer_enabled            = (x.at(12) == 0x00);
+
+            id(inkbird_co2_red_threshold).publish_state(static_cast<float>(display_red_thresh));
+            id(inkbird_co2_yellow_threshold).publish_state(static_cast<float>(display_yellow_thresh));
+            id(inkbird_buzzer_red_threshold).publish_state(static_cast<float>(buzzer_red_thresh));
+            id(inkbird_buzzer_yellow_threshold).publish_state(static_cast<float>(buzzer_yellow_thresh));
+            id(inkbird_buzzer_enabled).publish_state(buzzer_enabled);
+          }
+          return {};
+        }
+
+        // =====================================================================
+        // CMD 0x04: CO2 Alarm Master Switch, Repeat Mode & Max Scale (9 bytes)
+        // =====================================================================
+        case 0x04: {
+          if (x.size() >= 9) {
+            bool alarm_enabled = (x.at(4) == 0x01);
+            bool alarm_always  = (x.at(5) == 0x01);
+            uint16_t scale_max = (static_cast<uint16_t>(x.at(6)) << 8) | x.at(7);
+
+            ESP_LOGD("inkbird_dump", "Config 0x04 -> AlarmOn: %d | RepeatAlways: %d | Scale: %u",
+                     alarm_enabled, alarm_always, scale_max);
+
+            id(inkbird_alarm_enabled).publish_state(alarm_enabled);
+            id(inkbird_alarm_repeat_always).publish_state(alarm_always);
+            id(inkbird_sensor_scale).publish_state(static_cast<float>(scale_max));
+          }
+          return {};
+        }
+
+        // =====================================================================
+        // CMD 0x05: Calibration Offsets & Temperature Unit (12 bytes)
+        // =====================================================================
+        case 0x05: {
+          if (x.size() >= 12) {
+            int16_t raw_temp_offset = static_cast<int16_t>((static_cast<uint16_t>(x.at(4)) << 8) | x.at(5));
+            int16_t raw_hum_offset  = static_cast<int16_t>((static_cast<uint16_t>(x.at(6)) << 8) | x.at(7));
+            int16_t co2_offset      = static_cast<int16_t>((static_cast<uint16_t>(x.at(8)) << 8) | x.at(9));
+            bool is_fahrenheit      = (x.at(10) == 0x01);
+
+            id(inkbird_temp_offset).publish_state(static_cast<float>(raw_temp_offset) / 10.0f);
+            id(inkbird_humidity_offset).publish_state(static_cast<float>(raw_hum_offset) / 10.0f);
+            id(inkbird_co2_offset).publish_state(static_cast<float>(co2_offset));
+            id(inkbird_is_fahrenheit).publish_state(is_fahrenheit);
+          }
+          return {};
+        }
+
+        // =====================================================================
+        // CMD 0x06: Alarm Acknowledge / Silence Trigger (6 bytes)
+        // =====================================================================
+        case 0x06: {
+          ESP_LOGD("inkbird_dump", "Command 0x06 -> Alarm Toggle/Silence Ack (0x%02X)", x.at(4));
+          return {};
+        }
+
+        default: {
+          ESP_LOGD("inkbird_dump", "Unhandled command ID 0x%02X (%d bytes)", cmd, x.size());
+          return {};
+        }
       }
-      float humidity = static_cast<float>(raw_hum) / 10.0f;
-
-      // Publish the other 3 metrics to their template sensors
-      id(inkbird_temp).publish_state(temp);
-      id(inkbird_humidity).publish_state(humidity);
-      id(inkbird_pressure).publish_state(static_cast<float>(pressure));
-
-      // Return CO2 as the primary sensor's state
-      return static_cast<float>(co2);
     filters:
-      - throttle_average: 30s
+      - throttle: 30s
 
-  # 2. Template Sensors: Receive values pushed from the primary lambda
+  # 3. Primary Measurement Template Sensors
   - platform: template
     id: inkbird_temp
     name: "Temperature"
@@ -164,6 +303,95 @@ sensor:
     accuracy_decimals: 0
     filters:
       - throttle_average: 30s
+
+  # 4. Passive Configuration & Diagnostic Template Sensors (from CMD 0x03, 0x04, 0x05)
+  - platform: template
+    id: inkbird_co2_yellow_threshold
+    name: "CO2 Display Yellow Threshold"
+    device_class: carbon_dioxide
+    unit_of_measurement: 'ppm'
+    accuracy_decimals: 0
+    icon: 'mdi:alert-outline'
+    entity_category: diagnostic
+
+  - platform: template
+    id: inkbird_co2_red_threshold
+    name: "CO2 Display Red Threshold"
+    device_class: carbon_dioxide
+    unit_of_measurement: 'ppm'
+    accuracy_decimals: 0
+    icon: 'mdi:alert-octagon-outline'
+    entity_category: diagnostic
+
+  - platform: template
+    id: inkbird_buzzer_yellow_threshold
+    name: "CO2 Buzzer Yellow Threshold"
+    device_class: carbon_dioxide
+    unit_of_measurement: 'ppm'
+    accuracy_decimals: 0
+    icon: 'mdi:bell-alert-outline'
+    entity_category: diagnostic
+
+  - platform: template
+    id: inkbird_buzzer_red_threshold
+    name: "CO2 Buzzer Red Threshold"
+    device_class: carbon_dioxide
+    unit_of_measurement: 'ppm'
+    accuracy_decimals: 0
+    icon: 'mdi:bell-ring-outline'
+    entity_category: diagnostic
+
+  - platform: template
+    id: inkbird_sampling_interval
+    name: "Sampling Interval"
+    device_class: duration
+    unit_of_measurement: 'min'
+    accuracy_decimals: 0
+    icon: 'mdi:timer-outline'
+    entity_category: diagnostic
+
+  - platform: template
+    id: inkbird_sensor_scale
+    name: "CO2 Sensor Max Scale"
+    device_class: carbon_dioxide
+    unit_of_measurement: 'ppm'
+    accuracy_decimals: 0
+    icon: 'mdi:gauge-full'
+    entity_category: diagnostic
+
+  - platform: template
+    id: inkbird_temp_offset
+    name: "Temperature Calibration Offset"
+    device_class: temperature
+    unit_of_measurement: '°C'
+    accuracy_decimals: 1
+    icon: 'mdi:thermometer-plus'
+    entity_category: diagnostic
+
+  - platform: template
+    id: inkbird_humidity_offset
+    name: "Humidity Calibration Offset"
+    device_class: humidity
+    unit_of_measurement: '%'
+    accuracy_decimals: 1
+    icon: 'mdi:water-percent'
+    entity_category: diagnostic
+
+  - platform: template
+    id: inkbird_co2_offset
+    name: "CO2 Calibration Offset"
+    device_class: carbon_dioxide
+    unit_of_measurement: 'ppm'
+    accuracy_decimals: 0
+    icon: 'mdi:molecule-co2'
+    entity_category: diagnostic
+    
+  - platform: template
+    id: inkbird_is_fahrenheit
+    name: "Display Unit Fahrenheit"
+    icon: 'mdi:temperature-fahrenheit'
+    entity_category: diagnostic
+    
 interval:
   - interval: 120s
     then:
