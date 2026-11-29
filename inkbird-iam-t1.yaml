@@ -3,11 +3,11 @@ substitutions:
   friendly_name: Inkbird IAM-T1
   ble_client_id: inkbird_iam_t1_co2
   mac_address: 00:00:00:00:00:00
-  service_uuid: 'ffe0'
-  poll_uuid: 'ffe9'
   poll_data_packet: [0x55, 0xaa, 0x09, 0x06, 0x01, 0x0f]
-  notification_uuid: 'ffe4'
-
+  service_uuid: "0000ffe0-0000-1000-8000-00805f9b34fb"
+  notification_uuid: "0000ffe4-0000-1000-8000-00805f9b34fb"
+  write_uuid: "0000ffe9-0000-1000-8000-00805f9b34fb"
+  
 esphome:
   name: ${name}
   name_add_mac_suffix: false
@@ -43,7 +43,7 @@ ble_client:
         - ble_client.ble_write:
             id: ${ble_client_id}
             service_uuid: ${service_uuid}
-            characteristic_uuid: ${poll_uuid}
+            characteristic_uuid: ${write_uuid}
             value: ${poll_data_packet}
         - binary_sensor.template.publish:
             id: inkbird_ble_connected
@@ -54,6 +54,237 @@ ble_client:
             id: inkbird_ble_connected
             state: OFF
 
+script:
+  # CMD 0x02: Write Sampling Interval (1, 2, 5, or 10 min)
+  - id: inkbird_send_interval
+    mode: queued
+    parameters:
+      interval_code: int
+    then:
+      - ble_client.ble_write:
+          id: ${ble_client_id}
+          service_uuid: ${service_uuid}
+          characteristic_uuid: ${write_uuid}
+          value: !lambda |-
+            uint8_t code = static_cast<uint8_t>(interval_code);
+            std::vector<uint8_t> frame = {0x55, 0xAA, 0x02, 0x0B, code, 0x00, 0x01, 0x00, 0x00, 0x00};
+            uint8_t checksum = 0;
+            for (uint8_t b : frame) checksum += b;
+            frame.push_back(checksum);
+            ESP_LOGD("inkbird_write", "Sending CMD 0x02: %s", format_hex_pretty(frame).c_str());
+            return frame;
+            
+  # CMD 0x03: Write Display & Buzzer CO2 Thresholds
+  - id: inkbird_send_thresholds
+    mode: queued
+    parameters:
+      disp_red: int
+      disp_yel: int
+      buz_red: int
+      buz_yel: int
+    then:
+      - ble_client.ble_write:
+          id: ${ble_client_id}
+          service_uuid: ${service_uuid}
+          characteristic_uuid: ${write_uuid}
+          value: !lambda |-
+            uint16_t dr = static_cast<uint16_t>(disp_red);
+            uint16_t dy = static_cast<uint16_t>(disp_yel);
+            uint16_t br = static_cast<uint16_t>(buz_red);
+            uint16_t by = static_cast<uint16_t>(buz_yel);
+            std::vector<uint8_t> frame = {
+              0x55, 0xAA, 0x03, 0x0E,
+              static_cast<uint8_t>((dr >> 8) & 0xFF), static_cast<uint8_t>(dr & 0xFF),
+              static_cast<uint8_t>((dy >> 8) & 0xFF), static_cast<uint8_t>(dy & 0xFF),
+              static_cast<uint8_t>((br >> 8) & 0xFF), static_cast<uint8_t>(br & 0xFF),
+              static_cast<uint8_t>((by >> 8) & 0xFF), static_cast<uint8_t>(by & 0xFF),
+              0x00
+            };
+            uint8_t checksum = 0;
+            for (uint8_t b : frame) checksum += b;
+            frame.push_back(checksum);
+            ESP_LOGD("inkbird_write", "Sending CMD 0x03: %s", format_hex_pretty(frame).c_str());
+            return frame;
+
+  # CMD 0x04: Write Alarm Master Switch & Repeat Mode (Once vs Always)
+  - id: inkbird_send_alarm_config
+    mode: queued
+    parameters:
+      alarm_on: bool
+      repeat_always: bool
+    then:
+      - ble_client.ble_write:
+          id: ${ble_client_id}
+          service_uuid: ${service_uuid}
+          characteristic_uuid: ${write_uuid}
+          value: !lambda |-
+            uint8_t on_byte     = alarm_on ? 0x01 : 0x00;
+            uint8_t repeat_byte = repeat_always ? 0x01 : 0x00;
+
+            uint16_t scale = 5000;
+            if (id(inkbird_sensor_scale).has_state() && !std::isnan(id(inkbird_sensor_scale).state)) {
+              scale = static_cast<uint16_t>(id(inkbird_sensor_scale).state);
+            }
+            std::vector<uint8_t> frame = {
+              0x55, 0xAA, 0x04, 0x09,
+              on_byte, repeat_byte,
+              static_cast<uint8_t>((scale >> 8) & 0xFF),
+              static_cast<uint8_t>(scale & 0xFF)
+            };
+            uint8_t checksum = 0;
+            for (uint8_t b : frame) checksum += b;
+            frame.push_back(checksum);
+            ESP_LOGD("inkbird_write", "Sending CMD 0x04: %s", format_hex_pretty(frame).c_str());
+            return frame;
+
+  # CMD 0x05: Write Temperature Unit (°C vs °F) preserving current offsets
+  - id: inkbird_send_unit
+    mode: queued
+    parameters:
+      use_fahrenheit: bool
+    then:
+      - ble_client.ble_write:
+          id: ${ble_client_id}
+          service_uuid: ${service_uuid}
+          characteristic_uuid: ${write_uuid}
+          value: !lambda |-
+            int16_t t_off = id(inkbird_temp_offset).has_state() ? static_cast<int16_t>(roundf(id(inkbird_temp_offset).state * 10.0f)) : 0;
+            int16_t h_off = id(inkbird_humidity_offset).has_state() ? static_cast<int16_t>(roundf(id(inkbird_humidity_offset).state * 10.0f)) : 0;
+            int16_t c_off = id(inkbird_co2_offset).has_state() ? static_cast<int16_t>(roundf(id(inkbird_co2_offset).state)) : 0;
+            uint8_t unit_byte = use_fahrenheit ? 0x01 : 0x00;
+
+            std::vector<uint8_t> frame = {
+              0x55, 0xAA, 0x05, 0x0C,
+              static_cast<uint8_t>((t_off >> 8) & 0xFF), static_cast<uint8_t>(t_off & 0xFF),
+              static_cast<uint8_t>((h_off >> 8) & 0xFF), static_cast<uint8_t>(h_off & 0xFF),
+              static_cast<uint8_t>((c_off >> 8) & 0xFF), static_cast<uint8_t>(c_off & 0xFF),
+              unit_byte
+            };
+            uint8_t checksum = 0;
+            for (uint8_t b : frame) checksum += b;
+            frame.push_back(checksum);
+            ESP_LOGD("inkbird_write", "Sending CMD 0x05: %s", format_hex_pretty(frame).c_str());
+            return frame;            
+
+switch:
+  - platform: template
+    id: inkbird_alarm_switch
+    name: "CO2 Alarm Buzzer"
+    icon: "mdi:bell-ring"
+    optimistic: true
+    restore_mode: DISABLED
+    turn_on_action:
+      - script.execute:
+          id: inkbird_send_alarm_config
+          alarm_on: true
+          repeat_always: !lambda 'return id(inkbird_alarm_repeat_always).state;'
+      - lambda: 'id(inkbird_alarm_enabled).publish_state(true);'
+    turn_off_action:
+      - script.execute:
+          id: inkbird_send_alarm_config
+          alarm_on: false
+          repeat_always: !lambda 'return id(inkbird_alarm_repeat_always).state;'
+      - lambda: 'id(inkbird_alarm_enabled).publish_state(false);'
+
+select:
+  - platform: template
+    id: inkbird_interval_select
+    name: "Sampling Interval"
+    icon: "mdi:timer-outline"
+    entity_category: config
+    optimistic: true
+    options:
+      - "1 min"
+      - "2 min"
+      - "5 min"
+      - "10 min"
+    set_action:
+      - script.execute:
+          id: inkbird_send_interval
+          interval_code: !lambda |-
+            if (x == "1 min") return 0x00;
+            if (x == "2 min") return 0x01;
+            if (x == "5 min") return 0x02;
+            if (x == "10 min") return 0x04;
+            return 0x00;
+      - lambda: |-
+          if (x == "1 min") id(inkbird_sampling_interval).publish_state(1.0f);
+          else if (x == "2 min") id(inkbird_sampling_interval).publish_state(2.0f);
+          else if (x == "5 min") id(inkbird_sampling_interval).publish_state(5.0f);
+          else if (x == "10 min") id(inkbird_sampling_interval).publish_state(10.0f);
+
+  - platform: template
+    id: inkbird_repeat_select
+    name: "CO2 Alarm Repeat Mode"
+    icon: "mdi:repeat"
+    entity_category: config
+    optimistic: true
+    options:
+      - "Once"
+      - "Always"
+    set_action:
+      - script.execute:
+          id: inkbird_send_alarm_config
+          alarm_on: !lambda 'return id(inkbird_alarm_enabled).state;'
+          repeat_always: !lambda 'return (x == "Always");'
+      - lambda: 'id(inkbird_alarm_repeat_always).publish_state(x == "Always");'
+        
+  - platform: template
+    id: inkbird_unit_select
+    name: "Display Temperature Unit"
+    icon: "mdi:thermometer"
+    entity_category: config
+    optimistic: true
+    options:
+      - "°C"
+      - "°F"
+    set_action:
+      - script.execute:
+          id: inkbird_send_unit
+          use_fahrenheit: !lambda 'return (x == "°F");'
+      - lambda: 'id(inkbird_is_fahrenheit).publish_state(x == "°F");'
+
+number:
+  - platform: template
+    id: inkbird_buzzer_yellow_number
+    name: "CO2 Buzzer Yellow Threshold"
+    icon: "mdi:bell-alert-outline"
+    entity_category: config
+    unit_of_measurement: "ppm"
+    min_value: 400
+    max_value: 5000
+    step: 50
+    mode: box
+    optimistic: true
+    set_action:
+      - script.execute:
+          id: inkbird_send_thresholds
+          disp_red: !lambda 'return id(inkbird_co2_red_threshold).has_state() ? static_cast<int>(id(inkbird_co2_red_threshold).state) : 1400;'
+          disp_yel: !lambda 'return id(inkbird_co2_yellow_threshold).has_state() ? static_cast<int>(id(inkbird_co2_yellow_threshold).state) : 1000;'
+          buz_red: !lambda 'return id(inkbird_buzzer_red_threshold).has_state() ? static_cast<int>(id(inkbird_buzzer_red_threshold).state) : 1500;'
+          buz_yel: !lambda 'return static_cast<int>(x);'
+      - lambda: 'id(inkbird_buzzer_yellow_threshold).publish_state(x);'
+
+  - platform: template
+    id: inkbird_buzzer_red_number
+    name: "CO2 Buzzer Red Threshold"
+    icon: "mdi:bell-ring-outline"
+    entity_category: config
+    unit_of_measurement: "ppm"
+    min_value: 400
+    max_value: 5000
+    step: 50
+    mode: box
+    optimistic: true
+    set_action:
+      - script.execute:
+          id: inkbird_send_thresholds
+          disp_red: !lambda 'return id(inkbird_co2_red_threshold).has_state() ? static_cast<int>(id(inkbird_co2_red_threshold).state) : 1400;'
+          disp_yel: !lambda 'return id(inkbird_co2_yellow_threshold).has_state() ? static_cast<int>(id(inkbird_co2_yellow_threshold).state) : 1000;'
+          buz_red: !lambda 'return static_cast<int>(x);'
+          buz_yel: !lambda 'return id(inkbird_buzzer_yellow_threshold).has_state() ? static_cast<int>(id(inkbird_buzzer_yellow_threshold).state) : 800;'
+      - lambda: 'id(inkbird_buzzer_red_threshold).publish_state(x);'
+        
 binary_sensor:
   - platform: template
     id: inkbird_ble_connected
@@ -92,16 +323,11 @@ sensor:
     entity_category: diagnostic
     update_interval: 30s
 
-  # 2. Primary BLE Sensor: Subscribes to notifications and routes all 55 AA packets
+# 2. Internal Raw Packet Dispatcher: Listens to FFE4 notifications without publishing 0 on config frames
   - platform: ble_client
     ble_client_id: ${ble_client_id}
-    id: inkbird_co2
-    name: "CO2"
-    device_class: carbon_dioxide
-    state_class: measurement
-    unit_of_measurement: 'ppm'
-    accuracy_decimals: 0
-    icon: 'mdi:molecule-co2'
+    id: inkbird_ble_listener
+    internal: true
     service_uuid: ${service_uuid}
     characteristic_uuid: ${notification_uuid}
     notify: true
@@ -112,7 +338,7 @@ sensor:
 
       // Ignore unframed ack packets (e.g., 00-00-00-00-00-10) or short frames
       if (x.size() < 6 || x.at(0) != 0x55 || x.at(1) != 0xAA) {
-        return {};
+        return NAN;
       }
 
       // Validate modulo-256 checksum
@@ -122,7 +348,7 @@ sensor:
       }
       if (checksum != x.at(x.size() - 1)) {
         ESP_LOGW("inkbird", "Checksum mismatch: expected 0x%02X, got 0x%02X", checksum, x.at(x.size() - 1));
-        return {};
+        return NAN;
       }
 
       uint8_t cmd = x.at(2);
@@ -134,7 +360,7 @@ sensor:
         case 0x01: {
           if (x.size() < 13) {
             ESP_LOGW("inkbird", "Short measurement packet (%d bytes)", x.size());
-            return {};
+            return NAN;
           }
 
           bool is_fahrenheit = ((x.at(4) >> 4) & 0x0F) == 1;
@@ -147,7 +373,7 @@ sensor:
 
           if (co2 < 350 || co2 > 10000) {
             ESP_LOGW("inkbird", "Out-of-range CO2 reading ignored: %u ppm", co2);
-            return {};
+            return NAN;
           }
 
           float temp = static_cast<float>(raw_temp) / 10.0f;
@@ -163,12 +389,13 @@ sensor:
           ESP_LOGD("inkbird_dump", "Measurement -> Unit: %s | Temp(C): %.1f | Hum: %.1f | CO2: %u | Press: %u",
                    is_fahrenheit ? "F" : "C", temp, humidity, co2, pressure);
 
+          id(inkbird_co2).publish_state(static_cast<float>(co2));
           id(inkbird_temp).publish_state(temp);
           id(inkbird_humidity).publish_state(humidity);
           id(inkbird_pressure).publish_state(static_cast<float>(pressure));
           id(inkbird_is_fahrenheit).publish_state(is_fahrenheit);
-
-          return static_cast<float>(co2);
+          id(inkbird_unit_select).publish_state(is_fahrenheit ? "°F" : "°C");
+          break;
         }
 
         // =====================================================================
@@ -177,13 +404,23 @@ sensor:
         case 0x02: {
           if (x.size() >= 11) {
             uint8_t interval_code = x.at(4);
-            float interval_min = NAN;
-
             switch (interval_code) {
-              case 0x00: interval_min = 1.0f; break;
-              case 0x01: interval_min = 2.0f; break;
-              case 0x02: interval_min = 5.0f; break;
-              case 0x04: interval_min = 10.0f; break;
+              case 0x00:
+                id(inkbird_sampling_interval).publish_state(1.0f);
+                id(inkbird_interval_select).publish_state("1 min");
+                break;
+              case 0x01:
+                id(inkbird_sampling_interval).publish_state(2.0f);
+                id(inkbird_interval_select).publish_state("2 min");
+                break;
+              case 0x02:
+                id(inkbird_sampling_interval).publish_state(5.0f);
+                id(inkbird_interval_select).publish_state("5 min");
+                break;
+              case 0x04:
+                id(inkbird_sampling_interval).publish_state(10.0f);
+                id(inkbird_interval_select).publish_state("10 min");
+                break;
               default:
                 ESP_LOGW("inkbird", "Unknown sampling interval code: 0x%02X", interval_code);
                 break;
@@ -191,12 +428,8 @@ sensor:
 
             ESP_LOGD("inkbird_dump", "Config 0x02 -> IntervalCode: 0x%02X (%.0f min)",
                      interval_code, interval_min);
-
-            if (!std::isnan(interval_min)) {
-              id(inkbird_sampling_interval).publish_state(interval_min);
-            }
           }
-          return {};
+          break;
         }
 
         // =====================================================================
@@ -208,15 +441,17 @@ sensor:
             uint16_t display_yellow_thresh = (static_cast<uint16_t>(x.at(6)) << 8) | x.at(7);
             uint16_t buzzer_red_thresh     = (static_cast<uint16_t>(x.at(8)) << 8) | x.at(9);
             uint16_t buzzer_yellow_thresh  = (static_cast<uint16_t>(x.at(10)) << 8) | x.at(11);
-            bool buzzer_enabled            = (x.at(12) == 0x00);
+            bool buzzer_unmuted            = (x.at(12) == 0x00);
 
             id(inkbird_co2_red_threshold).publish_state(static_cast<float>(display_red_thresh));
             id(inkbird_co2_yellow_threshold).publish_state(static_cast<float>(display_yellow_thresh));
             id(inkbird_buzzer_red_threshold).publish_state(static_cast<float>(buzzer_red_thresh));
             id(inkbird_buzzer_yellow_threshold).publish_state(static_cast<float>(buzzer_yellow_thresh));
-            id(inkbird_buzzer_enabled).publish_state(buzzer_enabled);
+            id(inkbird_buzzer_red_number).publish_state(static_cast<float>(buzzer_red_thresh));
+            id(inkbird_buzzer_yellow_number).publish_state(static_cast<float>(buzzer_yellow_thresh));
+            id(inkbird_buzzer_enabled).publish_state(buzzer_unmuted);
           }
-          return {};
+          break;
         }
 
         // =====================================================================
@@ -232,10 +467,12 @@ sensor:
                      alarm_enabled, alarm_always, scale_max);
 
             id(inkbird_alarm_enabled).publish_state(alarm_enabled);
+            id(inkbird_alarm_switch).publish_state(alarm_enabled);
             id(inkbird_alarm_repeat_always).publish_state(alarm_always);
+            id(inkbird_repeat_select).publish_state(alarm_always ? "Always" : "Once");
             id(inkbird_sensor_scale).publish_state(static_cast<float>(scale_max));
           }
-          return {};
+          break;
         }
 
         // =====================================================================
@@ -252,8 +489,9 @@ sensor:
             id(inkbird_humidity_offset).publish_state(static_cast<float>(raw_hum_offset) / 10.0f);
             id(inkbird_co2_offset).publish_state(static_cast<float>(co2_offset));
             id(inkbird_is_fahrenheit).publish_state(is_fahrenheit);
+            id(inkbird_unit_select).publish_state(is_fahrenheit ? "°F" : "°C");
           }
-          return {};
+          break;
         }
 
         // =====================================================================
@@ -261,18 +499,31 @@ sensor:
         // =====================================================================
         case 0x06: {
           ESP_LOGD("inkbird_dump", "Command 0x06 -> Alarm Toggle/Silence Ack (0x%02X)", x.at(4));
-          return {};
+          break;
         }
 
         default: {
           ESP_LOGD("inkbird_dump", "Unhandled command ID 0x%02X (%d bytes)", cmd, x.size());
-          return {};
+          break;
         }
       }
-    filters:
-      - throttle: 30s
+
+      return NAN;
 
   # 3. Primary Measurement Template Sensors
+
+  # Clean CO2 Template Sensor (Only updated on valid CMD 0x01 packets)
+  - platform: template
+    id: inkbird_co2
+    name: "CO2"
+    device_class: carbon_dioxide
+    state_class: measurement
+    unit_of_measurement: 'ppm'
+    accuracy_decimals: 0
+    icon: 'mdi:molecule-co2'
+    filters:
+      - throttle_average: 30s
+        
   - platform: template
     id: inkbird_temp
     name: "Temperature"
@@ -402,7 +653,7 @@ interval:
             - ble_client.ble_write:
                 id: ${ble_client_id}
                 service_uuid: ${service_uuid}
-                characteristic_uuid: ${poll_uuid}
+                characteristic_uuid: ${write_uuid}
                 value: ${poll_data_packet}
       
 button:
